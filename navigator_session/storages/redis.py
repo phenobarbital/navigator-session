@@ -1,9 +1,11 @@
 """Using Redis for Saving Session Storage."""
+import math
 import time
 from typing import Optional
 from collections.abc import Callable
 from aiohttp import web
 from redis import asyncio as aioredis
+from redis.exceptions import WatchError
 from ..conf import (
     SESSION_URL,
     SESSION_KEY,
@@ -178,56 +180,26 @@ class RedisStorage(AbstractStorage):
             else:
                 # No Session Was Found
                 return None
+        raw = data
         try:
-            data = self._decoder(data)
-            # --- START VALIDATION ---
-            # If the session is effectively empty or lacks an identity mapping,
-            # it's an invalid/ghost session. We should delete it and return False.
-            session_content = data.get(SESSION_KEY)
-            if not data or list(data.keys()) == ['session_id'] or session_content is None:
-                self._logger.warning(
-                    f"Redis Storage: Invalid/Empty Session found for {session_id}. Deleting it."
-                )
-                try:
-                    await conn.delete(_id_)
-                except Exception as dex:
-                    self._logger.error(f"Failed to delete ghost session {_id_}: {dex}")
-                
-                if new is True:
-                    return await self.new_session(request, userdata)
-                return None
-            # --- END VALIDATION ---
-            
-            # Use the identity from the DB instead of the cookie identity
-            # because the session could belong to a user, not anonymous.
-            session_identity = data.get(SESSION_KEY, session_identity)
-            # Opt-in: fold the caller's fresh userdata over the stored payload.
-            # Default stays False so every existing consumer of this storage
-            # keeps byte-identical behaviour (1.1.0 discarded userdata here).
-            if merge_userdata is True and userdata:
-                data = {**data, **userdata}
-            
+            stored = self._decoder(raw)
+            if not isinstance(stored, dict) or stored.get(SESSION_KEY) is None:
+                return await self.new_session(request, userdata) if new else None
+            session_identity = stored[SESSION_KEY]
             session = SessionData(
-                id=session_id,
-                identity=session_identity,
-                data=data,
-                new=False,
-                max_age=self.max_age
+                id=session_id, identity=session_identity, data=stored,
+                new=False, max_age=self.max_age,
             )
-        except Exception as err:  # pylint: disable=W0703
-            self._logger.warning(
-                f"Error creating Session Data: {err}"
-            )
-            session = SessionData(
-                id=session_id,
-                identity=session_identity,
-                data=None,
-                new=True,
-                max_age=self.max_age
-            )
-        ## add other options to session:
+            if session.empty:
+                return await self.new_session(request, userdata) if new else None
+            if merge_userdata and userdata:
+                for key, value in userdata.items():
+                    if key != "renewal_expires_at":
+                        session[key] = value
+        except (ValueError, KeyError, TypeError, OverflowError):
+            return None
+        session._storage_snapshot = raw
         self.session_info(session, request)
-        session[SESSION_KEY] = session_id
         request[SESSION_KEY] = session_identity
         request[SESSION_ID] = session_id
         request[SESSION_OBJECT] = session
@@ -240,9 +212,55 @@ class RedisStorage(AbstractStorage):
             self.save_cookie(
                 response,
                 cookie_data=cookie_data,
-                max_age=self.max_age
+                max_age=min(self.max_age, max(0, int(stored["renewal_expires_at"] - time.time())))
+                if "renewal_expires_at" in stored else self.max_age
             )
         return session
+
+    async def renew_session(self, session_id, identity, *, deadline, prepare) -> bool:
+        """Commit a live session renewal and the writes returned by prepare."""
+        if not session_id or not identity or type(deadline) not in (int, float):
+            return False
+        if not time.time() < deadline < math.inf:
+            return False
+        conn = aioredis.Redis(connection_pool=self._redis)
+        key = f"session:{session_id}"
+        index = f"user:{identity}"
+        for _ in range(3):
+            async with conn.pipeline() as pipe:
+                try:
+                    await pipe.watch(key, index)
+                    raw = await pipe.get(key)
+                    if raw is None or await pipe.get(index) != session_id:
+                        return False
+                    try:
+                        row = self._decoder(raw)
+                        if (not isinstance(row, dict) or row.get(SESSION_ID) != session_id
+                                or row.get(SESSION_KEY) != identity or not row.get("created")):
+                            return False
+                        if SessionData(data=row, max_age=self.max_age).empty:
+                            return False
+                    except (ValueError, TypeError, OverflowError):
+                        return False
+                    queue = await prepare(pipe, dict(row))
+                    if not callable(queue) or SessionData(data=row, max_age=self.max_age).empty:
+                        return False
+                    now = time.time()
+                    effective = min(deadline, now + self.max_age)
+                    ttl = int(effective - now)
+                    if ttl <= 0 or min(await pipe.pttl(key), await pipe.pttl(index)) <= 0:
+                        return False
+                    row["renewal_expires_at"] = effective
+                    packed = self._encoder(row)
+                    pipe.multi()
+                    queue(pipe)
+                    pipe.set(key, packed, ex=ttl)
+                    pipe.expire(index, ttl)
+                    await pipe.execute()
+                    return True
+                except WatchError:
+                    continue
+        return False
 
     async def save_session(
         self,
@@ -256,17 +274,39 @@ class RedisStorage(AbstractStorage):
             session_id = session.get(SESSION_ID, None)
         if not session_id:
             session_id = self.id_factory()
-        if session.empty:
-            data = {}
-        data = self._encoder(session.session_data())
-        max_age = session.max_age
-        expire = max_age if max_age else self.max_age
+        expire = session.max_age or self.max_age
         try:
             conn = aioredis.Redis(connection_pool=self._redis)
-            _id_ = f"session:{session_id}"
-            await conn.set(
-                _id_, data, expire
-            )
+            key = f"session:{session_id}"
+            async with conn.pipeline() as pipe:
+                await pipe.watch(key)
+                raw = await pipe.get(key)
+                if raw is None or raw != getattr(session, "_storage_snapshot", None):
+                    return False
+                stored = self._decoder(raw)
+                if SessionData(data=stored, max_age=self.max_age).empty:
+                    return False
+                identity = stored.get(SESSION_KEY)
+                if identity is not None and ("login_generation" in stored or "renewal_expires_at" in stored):
+                    index = f"user:{identity}"
+                    await pipe.watch(index)
+                    if await pipe.get(index) != session_id:
+                        return False
+                row = dict(session.session_data())
+                row.pop("renewal_expires_at", None)
+                if "renewal_expires_at" in stored:
+                    deadline = stored["renewal_expires_at"]
+                    expire = min(expire, int(deadline - time.time()))
+                    if expire <= 0:
+                        return False
+                    row["renewal_expires_at"] = deadline
+                data = self._encoder(row)
+                pipe.multi()
+                pipe.set(key, data, ex=expire)
+                await pipe.execute()
+                session._storage_snapshot = data
+        except WatchError:
+            return False
         except Exception as err:  # pylint: disable=W0703
             self._logger.exception(err, stack_info=True)
             return False
@@ -278,7 +318,7 @@ class RedisStorage(AbstractStorage):
             self.save_cookie(
                 response,
                 cookie_data=cookie_data,
-                max_age=self.max_age
+                max_age=expire
             )
 
     async def new_session(
@@ -316,6 +356,7 @@ class RedisStorage(AbstractStorage):
         # saving this new session on DB
         try:
             t = time.time()
+            data.pop('renewal_expires_at', None)
             data['created'] = t
             data['last_visit'] = t
             data[SESSION_KEY] = session_identity
@@ -342,6 +383,7 @@ class RedisStorage(AbstractStorage):
                 new=True,
                 max_age=self.max_age
             )
+            session._storage_snapshot = dt
             if self._use_cookies is True and response is not None:
                 cookie_data = {
                     "last_visit": t,
