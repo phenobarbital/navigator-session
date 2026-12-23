@@ -28,6 +28,10 @@ class FakeRedis:
         self.store.pop(key, None)
         return 1
 
+    async def set(self, key, value, ex=None):
+        self.store[key] = value
+        return True
+
 
 class FakeRequest(dict):
     remote = "127.0.0.1"
@@ -50,6 +54,24 @@ def _seed(session_id="sid-1", **extra):
     payload = {SESSION_KEY: "user-1", "auth_token": "OLD", **extra}
     FakeRedis.store[f"session:{session_id}"] = json.dumps(payload)
     return session_id
+
+
+@pytest.mark.asyncio
+class TestMissingIdentity:
+    """A request without an identity never shares the "user:None" index."""
+
+    async def test_anonymous_request_does_not_load_indexed_session(self, storage):
+        FakeRedis.store["user:None"] = _seed()
+        assert await storage.load_session(FakeRequest(), None, new=False) is None
+
+    async def test_new_session_without_identity_writes_no_index(self, storage):
+        session = await storage.new_session(FakeRequest(), {"name": "anon"})
+        assert session.session_id
+        assert not [key for key in FakeRedis.store if key.startswith("user:")]
+
+    async def test_new_session_with_identity_still_writes_index(self, storage):
+        session = await storage.new_session(FakeRequest({SESSION_KEY: "user-9"}), {})
+        assert FakeRedis.store["user:user-9"] == session.session_id
 
 
 @pytest.mark.asyncio

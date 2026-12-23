@@ -1,3 +1,15 @@
+1.2.1 (2026-12-24)
+==================
+
+- **Fix: a request without an identity could load another user's session.**
+  ``RedisStorage.new_session`` indexed a session created without an identity
+  under the literal key ``user:None``, and ``load_session`` looked that key up
+  for any request that carried neither a session id nor an identity. Once one
+  such session existed, an anonymous request was handed it. A missing identity
+  is no longer looked up (``get_session_id`` returns ``None``) and no index is
+  written for it. Sessions created with an identity are unchanged; a session
+  without one is still stored and reachable by its session id.
+
 1.1.3 (2026-11-12)
 ==================
 

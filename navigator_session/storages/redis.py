@@ -100,7 +100,13 @@ class RedisStorage(AbstractStorage):
         return True
 
     async def get_session_id(self, conn: aioredis.Redis, identity: str) -> str:
-        """Get Session ID from Redis."""
+        """Get Session ID from Redis.
+
+        A request without an identity has no session of its own: looking up
+        "user:None" would hand it whichever session was indexed there.
+        """
+        if identity is None:
+            return None
         try:
             session_id = await conn.get(f"user:{identity}")
         except Exception as err:
@@ -366,12 +372,13 @@ class RedisStorage(AbstractStorage):
             result = await conn.set(
                 _id_, dt, self.max_age
             )
-            # Saving the Session ID on redis:
-            await conn.set(
-                f"user:{session_identity}",
-                session_id,
-                self.max_age
-            )
+            # Saving the Session ID on redis (never under a missing identity):
+            if session_identity is not None:
+                await conn.set(
+                    f"user:{session_identity}",
+                    session_id,
+                    self.max_age
+                )
         except Exception as err:  # pylint: disable=W0703
             self._logger.exception(err)
             return False
