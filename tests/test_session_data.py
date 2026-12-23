@@ -551,3 +551,31 @@ class TestRepr:
         repr_str = repr(session)
         assert 'name' in repr_str
         assert 'dm' in repr_str
+
+
+@pytest.mark.parametrize("deadline", [100, 99, None, False, "101", float("inf"), float("nan")])
+def test_renewal_deadline_fails_closed(monkeypatch, deadline):
+    from unittest.mock import Mock
+    from datetime import datetime, timezone
+    import navigator_session.data as module
+
+    instant = datetime.fromtimestamp(100, timezone.utc)
+    monkeypatch.setattr(module, "datetime", Mock(now=lambda tz: instant))
+    row = {"created": 1, "vault": "original", "renewal_expires_at": deadline}
+    assert SessionData(data=row, max_age=5).empty
+
+
+def test_repeated_deadlines_keep_original_session(monkeypatch):
+    from unittest.mock import Mock
+    from datetime import datetime, timezone
+    import navigator_session.data as module
+
+    row = {"created": 1, "vault": "original", "user": 3}
+    for now in (100, 200):
+        instant = datetime.fromtimestamp(now, timezone.utc)
+        monkeypatch.setattr(module, "datetime", Mock(now=lambda tz: instant))
+        assert SessionData(data=row, max_age=5).empty
+        renewed = SessionData(data={**row, "renewal_expires_at": now + 5}, max_age=5)
+        assert renewed.created == 1
+        assert renewed["user"] == 3
+        assert renewed["vault"] == "original"

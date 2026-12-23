@@ -1,3 +1,4 @@
+import math
 import uuid
 import time
 from typing import Union, Optional, Any
@@ -105,7 +106,12 @@ class SessionData(MutableMapping[str, Any]):
         now = int(self._now.timestamp())
         self._now = now  # time for this instance creation
         age = now - created if created else 0
-        if max_age is not None and age > max_age:
+        if data and 'renewal_expires_at' in data:
+            deadline = data['renewal_expires_at']
+            if (type(deadline) not in (int, float)
+                    or not self.__created__.timestamp() < deadline < math.inf):
+                data = None
+        elif max_age is not None and age > max_age:
             data = None
         self._created = now if self._new or created is None else created
         ## Data updating.
